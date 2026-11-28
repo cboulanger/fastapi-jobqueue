@@ -392,3 +392,56 @@ async def test_deleted_hook_not_called_for_missing_job(manager: JobManager, hook
     with pytest.raises(JobNotFound):
         await manager.delete("nope")
     assert hooks.deleted_ids == []
+
+
+async def test_expired_lease_of_a_job_this_worker_still_runs_is_renewed(db_path: Path, hooks: RecordingHooks) -> None:
+    # a blocking call stalls the event loop longer than the lease; the job is not failed afterwards
+    clock = Clock()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(ctx: JobContext, _params: None) -> str:
+        started.set()
+        await release.wait()
+        return "ok"
+
+    manager = make_manager(SqliteJobStore(db_path), clock, hooks)
+    # the monitor and the maintenance task do not run on their own during the test
+    manager.poll_interval = manager.maintenance_interval = 60
+    manager.handler("slow")(slow)
+    await manager.start()
+    try:
+        job = await manager.submit("slow", owner="alice", resources=["file-1"])
+        await asyncio.wait_for(started.wait(), 5)
+        clock.advance(manager.lease_ttl + 1)
+        await manager.maintain()
+        current = manager.store.get(job.id)
+        assert current is not None and current.status == "active"
+        assert current.lease is not None and current.lease.expires_at.timestamp() > clock()
+        assert job.id in hooks.renewed
+        release.set()
+        done = await wait_status(manager, job.id, "done")
+    finally:
+        await manager.stop()
+    assert done.result == "ok"
+
+
+async def test_a_stalled_event_loop_is_logged(manager: JobManager, clock: Clock, caplog: pytest.LogCaptureFixture) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(ctx: JobContext, _params: None) -> None:
+        started.set()
+        await release.wait()
+
+    manager.handler("slow")(slow)
+    await manager.start()
+    job = await manager.submit("slow", owner="alice")
+    await asyncio.wait_for(started.wait(), 5)
+    with caplog.at_level("WARNING", logger="fastapi_jobqueue.manager"):
+        clock.advance(manager.lease_ttl)
+
+        async def logged() -> bool:
+            return any("event loop of this worker was blocked" in r.message for r in caplog.records)
+
+        await wait_for(logged)
+    release.set()
+    await wait_status(manager, job.id, "done")
