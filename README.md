@@ -102,7 +102,7 @@ job = await jobs.submit("ocr", {"file_id": "abc"}, owner=user_id, resources=["do
 
 - `ctx.report(value=None, *, done, total, unit, phase, eta_seconds, message, data)` updates the progress; omitted fields keep their value, and `value` is computed from `done`/`total`. Writes are coalesced to one per `report_interval` (default 1 s); a new phase or message is written at once.
 - `ctx.report()`, `ctx.save_step()` and `ctx.check_cancelled()` raise `JobCancelled` when the user cancelled the job. It is a `BaseException`, so `except Exception` handlers do not swallow it. With `cancel_task=True`, a cancel also cancels the handler's task, which interrupts an awaited call at once.
-- For blocking work in a thread (`asyncio.to_thread`), use `ctx.report_threadsafe(...)` and `ctx.check_cancelled()`.
+- Handlers must not block the event loop: the lease of a running server job is renewed by an asyncio task of the worker. A blocking call longer than `lease_ttl` (e.g. a synchronous HTTP request) stalls the renewal and every other request of the worker. The worker logs a warning, and its own maintenance renews the lease of a job it still runs, but another worker may take the job over or fail it meanwhile. Run blocking work in a thread (`asyncio.to_thread`) and use `ctx.report_threadsafe(...)` and `ctx.check_cancelled()` there.
 - `max_concurrent` limits the active jobs of the type across all workers.
 - `resumable=True`: after an interruption (worker restart or crash), the handler runs again in any worker, with the saved steps (`ctx.attempt` is then above 1). After 3 attempts the job fails. Without it, an interrupted job fails.
 - An exception fails the job with its message; an exception with an integer `status_code` attribute sets the error status.

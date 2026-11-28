@@ -10,7 +10,7 @@ manager:
 - monitor (one per running job): renews the job's lease, picks up cancel requests, writes
   coalesced progress
 - maintenance: handles expired leases (a resumable server job is queued again, a client job
-  becomes interrupted), discards interrupted jobs after their resume window and deletes finished
+  becomes interrupted; a job that this worker still runs keeps its lease), discards interrupted jobs after their resume window and deletes finished
   jobs after their retention time
 - event bus: delivers events to this worker's subscribers (see events.py)
 """
@@ -822,9 +822,14 @@ class JobManager:
 
     async def _monitor(self, job_id: str) -> None:
         """Renew the lease of a running job, pick up cancel requests and write coalesced progress."""
-        last_renew = self.clock()
+        last_renew = last_tick = self.clock()
         while True:
             await asyncio.sleep(self.poll_interval)
+            tick = self.clock()
+            stalled = tick - last_tick - self.poll_interval
+            last_tick = tick
+            if stalled >= self.lease_ttl / 3:
+                logger.warning(f"Job {job_id}: the event loop of this worker was blocked for {stalled:.0f} s, so the lease could not be renewed in time (lease_ttl {self.lease_ttl:g} s). Run blocking calls of job handlers with asyncio.to_thread().")
             running = self._running.get(job_id)
             if running is None:
                 return
@@ -881,6 +886,16 @@ class JobManager:
                     logger.info(f"Deleted finished job {job.id}")
 
     async def _lease_expired(self, job: Job, now: float) -> None:
+        running = self._running.get(job.id)
+        if running is not None and not running.task.done() and job.lease is not None and job.lease.holder == self.worker_id:
+            # this worker still runs the job, but could not renew the lease (its event loop was
+            # blocked): it is alive, so it keeps the job unless another worker took it over meanwhile
+            renewed = await asyncio.to_thread(self.store.update, job.id, {"lease_expires": now + self.lease_ttl}, now=now, expect_status=("active",), expect_holder=self.worker_id, event=False)
+            if renewed is not None:
+                logger.warning(f"The lease of job {job.id} ({job.type}) expired while this worker still runs it, probably because a blocking call stalled the event loop; renewed it")
+                if renewed.resources:
+                    await call_hook(self.hooks.renew(renewed))
+                return
         job_type = self.types.get(job.type)
         expired_lease = {"expect_status": ("active",), "lease_expired_before": now}
         if job.cancel_requested:
@@ -910,5 +925,5 @@ class JobManager:
             elif job_type.resumable:
                 reason = "The job was interrupted too often."
             else:
-                reason = "The job was interrupted by a server restart."
+                reason = "The job was interrupted: its worker restarted or stopped responding."
             await self._finish(job, "error", now=now, error=JobError(message=reason, status=503), **expired_lease)
