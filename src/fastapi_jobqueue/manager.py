@@ -238,6 +238,7 @@ class _Running:
     context: JobContext
     job_type: JobType
     lost: bool = False
+    monitor: asyncio.Task[None] | None = None
 
 
 class JobManager:
@@ -785,6 +786,9 @@ class JobManager:
     async def _run(self, job: Job, job_type: JobType, context: JobContext) -> None:
         assert job_type.handler is not None
         monitor = asyncio.create_task(self._monitor(job.id))
+        running = self._running.get(job.id)
+        if running is not None:
+            running.monitor = monitor
         try:
             params: Any = job.params
             if job_type.params_model is not None:
@@ -818,6 +822,11 @@ class JobManager:
             self._kick()
 
     async def _finish_run(self, job: Job, context: JobContext, status: Literal["done", "error", "cancelled"], *, result: JsonValue = None, error: JobError | None = None) -> None:
+        # The monitor must not see the finished status and cancel the run before it released the
+        # resources, so it stops first
+        running = self._running.get(job.id)
+        if running is not None and running.monitor is not None:
+            running.monitor.cancel()
         await asyncio.sleep(0)  # apply reports that threads scheduled with report_threadsafe()
         progress = context._progress
         if status == "done" and progress.total:
