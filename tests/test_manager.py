@@ -1,19 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import time
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import BaseModel
 
 from fastapi_jobqueue import (
     InputChanged,
+    Job,
     InvalidParams,
     JobCancelled,
     JobContext,
     JobManager,
     JobNotFound,
     LeaseConflict,
+    MemoryJobStore,
     Progress,
     ResourceBusy,
     SqliteJobStore,
@@ -363,6 +368,38 @@ async def test_a_new_phase_starts_without_the_counts_of_the_previous_one(manager
     assert (extracting.value, extracting.done, extracting.total, extracting.unit, extracting.eta_seconds) == (None, None, None, None, None)
     assert saving.value == 25 and saving.unit is None
     assert cleared.phase == "Saving" and cleared.value is None and cleared.done is None
+
+
+class SlowFinishStore(MemoryJobStore):
+    """Returns slowly from the update that finishes a job, after the change is stored."""
+
+    def update(self, job_id: str, changes: Mapping[str, Any], **kwargs: Any) -> Job | None:
+        updated = super().update(job_id, changes, **kwargs)
+        if changes.get("status") in ("done", "error", "cancelled"):
+            time.sleep(0.2)
+        return updated
+
+
+async def test_resources_are_released_when_the_monitor_sees_the_finished_status_first(clock: Clock, hooks: RecordingHooks) -> None:
+    manager = make_manager(SlowFinishStore(), clock, hooks)
+
+    @manager.handler("quick")
+    async def quick(_ctx: JobContext, _params: None) -> int:
+        return 1
+
+    try:
+        await manager.start()
+        job = await manager.submit("quick", owner="alice", resources=["file:a"])
+        done = await wait_status(manager, job.id, "done")
+        assert done.result == 1
+        await wait_for(lambda: _released(hooks, job.id), timeout=2.0)
+        assert hooks.held == {}
+    finally:
+        await manager.stop()
+
+
+async def _released(hooks: RecordingHooks, job_id: str) -> bool:
+    return job_id in hooks.released
 
 
 async def test_delete_stops_a_running_job(manager: JobManager, hooks: RecordingHooks) -> None:
