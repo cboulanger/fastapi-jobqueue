@@ -338,6 +338,33 @@ async def test_report_threadsafe_and_check_cancelled_from_a_thread(manager: JobM
     assert done.progress.done == 5 and done.progress.value == 100
 
 
+async def test_a_new_phase_starts_without_the_counts_of_the_previous_one(manager: JobManager) -> None:
+    snapshots: list[Progress] = []
+
+    @manager.handler("phases")
+    async def phases(ctx: JobContext, _params: None) -> None:
+        await ctx.report(done=70, total=70, unit="page", phase="Recognizing text", eta_seconds=0)
+        await ctx.flush()
+        snapshots.append((await manager.get(ctx.job_id)).progress)
+        await ctx.report(phase="Extracting")
+        snapshots.append((await manager.get(ctx.job_id)).progress)
+        await ctx.report(done=1, total=4, phase="Saving")
+        snapshots.append((await manager.get(ctx.job_id)).progress)
+        await ctx.report(done=None, total=None)
+        await ctx.flush()
+        snapshots.append((await manager.get(ctx.job_id)).progress)
+
+    await manager.start()
+    job = await manager.submit("phases", owner="alice")
+    await wait_status(manager, job.id, "done")
+    recognized, extracting, saving, cleared = snapshots
+    assert recognized.value == 100 and recognized.done == 70
+    assert extracting.phase == "Extracting"
+    assert (extracting.value, extracting.done, extracting.total, extracting.unit, extracting.eta_seconds) == (None, None, None, None, None)
+    assert saving.value == 25 and saving.unit is None
+    assert cleared.phase == "Saving" and cleared.value is None and cleared.done is None
+
+
 async def test_delete_stops_a_running_job(manager: JobManager, hooks: RecordingHooks) -> None:
     started = asyncio.Event()
     stopped = asyncio.Event()

@@ -147,9 +147,12 @@ class JobContext:
         data: JsonValue = _NO_CHANGE,
     ) -> None:
         """
-        Report progress; omitted fields keep their value. Without `value`, it is computed from
-        `done` and `total` when both are known. Writes are coalesced to one per `report_interval`;
-        a change of the phase or the message is written at once.
+        Report progress; omitted fields keep their value, except that a new phase starts without
+        the counts of the previous one (`value`, `done`, `total`, `unit` and `eta_seconds` are
+        reset unless given). Without `value`, it is computed from `done` and `total` when both
+        are known, and is unknown (None) when a report clears either of them. Writes are
+        coalesced to one per `report_interval`; a change of the phase or the message is written
+        at once.
 
         Raises:
             JobCancelled: if a cancel was requested
@@ -186,10 +189,19 @@ class JobContext:
         }
         urgent = False
         if changes:
-            merged = {**self._progress.model_dump(), **changes}
-            if "value" not in changes and merged["total"] and merged["done"] is not None:
-                merged["value"] = min(100, round(merged["done"] * 100 / merged["total"]))
-            if "phase" in changes and changes["phase"] != self._progress.phase:
+            new_phase = "phase" in changes and changes["phase"] != self._progress.phase
+            current = self._progress.model_dump()
+            if new_phase:
+                # The counts of the previous phase do not describe the new one
+                current.update(value=None, done=None, total=None, unit=None, eta_seconds=None)
+            merged = {**current, **changes}
+            if "value" not in changes:
+                if merged["total"] and merged["done"] is not None:
+                    merged["value"] = min(100, round(merged["done"] * 100 / merged["total"]))
+                elif "done" in changes or "total" in changes:
+                    # Without both counts the progress is unknown
+                    merged["value"] = None
+            if new_phase:
                 urgent = True
             self._progress = Progress.model_validate(merged)
         if message is not _NO_CHANGE and message != self._message:
