@@ -26,7 +26,7 @@ from typing import Any
 from pydantic import JsonValue
 
 from .auth import Principal
-from .models import Job, JobError, JobEvent, Lease, Progress, Step
+from .models import Job, JobError, JobEvent, Lease, MessageDetail, Progress, Step
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     status TEXT NOT NULL,
     progress TEXT NOT NULL,
     message TEXT,
+    message_detail TEXT,
     data TEXT,
     params TEXT,
     input_hash TEXT,
@@ -72,6 +73,7 @@ CREATE TABLE IF NOT EXISTS job_events (
     status TEXT NOT NULL,
     progress TEXT NOT NULL,
     message TEXT,
+    message_detail TEXT,
     data TEXT,
     result TEXT,
     error TEXT,
@@ -81,7 +83,7 @@ CREATE INDEX IF NOT EXISTS job_events_job ON job_events (job_id, seq);
 """
 
 UPDATABLE_COLUMNS = frozenset({
-    "status", "progress", "message", "data", "result", "error", "lease_holder", "lease_expires",
+    "status", "progress", "message", "message_detail", "data", "result", "error", "lease_holder", "lease_expires",
     "cancel_requested", "attempts", "finished_at", "expires_at",
 })
 JSON_COLUMNS = frozenset({"data", "params", "result"})
@@ -105,6 +107,10 @@ def _column_value(column: str, value: Any) -> Any:
     """Convert a value given to `update()` to what is stored in the column."""
     if column == "progress":
         return (value if isinstance(value, Progress) else Progress.model_validate(value)).model_dump_json()
+    if column == "message_detail":
+        if value is None:
+            return None
+        return (value if isinstance(value, MessageDetail) else MessageDetail.model_validate(value)).model_dump_json()
     if column == "error":
         if value is None:
             return None
@@ -140,6 +146,14 @@ class SqliteJobStore:
             self._conn.execute("PRAGMA synchronous = NORMAL")
         with self._lock:
             self._conn.executescript(SCHEMA)
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """Add the columns that databases of older versions lack."""
+        for table in ("jobs", "job_events"):
+            columns = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+            if "message_detail" not in columns:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN message_detail TEXT")
 
     def close(self) -> None:
         with self._lock:
@@ -175,6 +189,7 @@ class SqliteJobStore:
             status=row["status"],
             progress=Progress.model_validate_json(row["progress"]),
             message=row["message"],
+            message_detail=MessageDetail.model_validate_json(row["message_detail"]) if row["message_detail"] else None,
             data=_load(row["data"]),
             params=_load(row["params"]),
             input_hash=row["input_hash"],
@@ -202,6 +217,7 @@ class SqliteJobStore:
             status=row["status"],
             progress=Progress.model_validate_json(row["progress"]),
             message=row["message"],
+            message_detail=MessageDetail.model_validate_json(row["message_detail"]) if row["message_detail"] else None,
             data=_load(row["data"]),
             result=_load(row["result"]),
             error=JobError.model_validate_json(row["error"]) if row["error"] else None,
@@ -214,8 +230,8 @@ class SqliteJobStore:
         conn.execute("UPDATE jobs SET seq = seq + 1 WHERE id = ?", (job_id,))
         row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         conn.execute(
-            "INSERT INTO job_events (job_id, seq, at, status, progress, message, data, result, error, cancel_requested) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (job_id, row["seq"], now, row["status"], row["progress"], row["message"], row["data"],
+            "INSERT INTO job_events (job_id, seq, at, status, progress, message, message_detail, data, result, error, cancel_requested) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (job_id, row["seq"], now, row["status"], row["progress"], row["message"], row["message_detail"], row["data"],
              row["result"] if row["status"] == "done" else None, row["error"], row["cancel_requested"]),
         )
         if row["seq"] % 10 == 0:
@@ -238,9 +254,9 @@ class SqliteJobStore:
                 if existing is not None:
                     return self._job(existing), False
             conn.execute(
-                "INSERT INTO jobs (id, type, owner, visibility, driver, status, progress, message, data, params, input_hash, resources, idempotency_key, created_at, updated_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO jobs (id, type, owner, visibility, driver, status, progress, message, message_detail, data, params, input_hash, resources, idempotency_key, created_at, updated_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (job.id, job.type, job.owner, job.visibility, job.driver, job.status, job.progress.model_dump_json(),
-                 job.message, _dump(job.data), _dump(job.params), job.input_hash, json.dumps(job.resources),
+                 job.message, _column_value("message_detail", job.message_detail), _dump(job.data), _dump(job.params), job.input_hash, json.dumps(job.resources),
                  idempotency_key, now, now, job.expires_at.timestamp() if job.expires_at else None),
             )
             self._append_event(conn, job.id, now)
