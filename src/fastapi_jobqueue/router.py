@@ -49,7 +49,7 @@ def _http(error: JobQueueError) -> HTTPException:
 def _snapshot_event(job: Job, global_id: int | None = None) -> JobEvent:
     return JobEvent(
         id=global_id, seq=job.seq, job_id=job.id, type=job.type, status=job.status, progress=job.progress,
-        message=job.message, data=job.data, result=job.result if job.status == "done" else None,
+        message=job.message, message_detail=job.message_detail, data=job.data, result=job.result if job.status == "done" else None,
         error=job.error, cancel_requested=job.cancel_requested, at=job.updated_at,
     )
 
@@ -281,7 +281,7 @@ def create_router(manager: JobManager, **kwargs: Any) -> APIRouter:
 
     @router.post("/{job_id}/report", response_model=Job, summary="Report the progress of a client job")
     async def report(job_id: str, body: ReportRequest, principal: Principal = Depends(current_principal)) -> Job:
-        return await run(manager.report(job_id, body.holder, progress=body.progress, message=body.message, data=body.data, principal=principal))
+        return await run(manager.report(job_id, body.holder, progress=body.progress, message=body.message, message_detail=body.message_detail, data=body.data, principal=principal))
 
     @router.post("/{job_id}/finish", response_model=Job, summary="Finish a client job")
     async def finish(job_id: str, body: FinishRequest, principal: Principal = Depends(current_principal)) -> Job:

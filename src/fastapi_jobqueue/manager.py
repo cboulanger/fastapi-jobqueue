@@ -45,13 +45,22 @@ from .errors import (
     UnknownJobType,
 )
 from .events import EventBus
-from .models import FINISHED_STATUSES, Driver, Job, JobError, Progress, Step, Visibility
+from .models import FINISHED_STATUSES, Driver, Job, JobError, MessageDetail, MessageFormatter, Progress, Step, Visibility
 from .store import SqliteJobStore
 
 logger = logging.getLogger(__name__)
 
 Handler = Callable[["JobContext", Any], Awaitable[Any]]
 """A server job handler: receives the context and the parameters, returns a JSON-serializable result."""
+
+MESSAGES: dict[str, str] = {
+    "jobqueue.input_changed": "The input of the job changed, so it was not resumed.",
+    "jobqueue.not_resumed": "The job was not resumed in time.",
+    "jobqueue.no_worker": "The job was interrupted, and no worker can run it.",
+    "jobqueue.interrupted_too_often": "The job was interrupted too often.",
+    "jobqueue.worker_lost": "The job was interrupted: its worker restarted or stopped responding.",
+}
+"""Codes and default texts of the messages of the job queue itself."""
 
 MAX_ATTEMPTS = 3
 """A server job that was interrupted this many times (e.g. it crashes its worker) fails."""
@@ -88,6 +97,7 @@ class JobContext:
         self._steps = steps
         self._progress = job.progress
         self._message = job.message
+        self._message_detail = job.message_detail
         self._data: JsonValue = job.data
         self._dirty = False
         self._last_write = 0.0
@@ -144,6 +154,8 @@ class JobContext:
         phase: str | None = _NO_CHANGE,
         eta_seconds: int | None = _NO_CHANGE,
         message: str | None = _NO_CHANGE,
+        message_code: str | None = _NO_CHANGE,
+        message_params: Mapping[str, JsonValue] | None = None,
         data: JsonValue = _NO_CHANGE,
     ) -> None:
         """
@@ -154,11 +166,16 @@ class JobContext:
         coalesced to one per `report_interval`; a change of the phase or the message is written
         at once.
 
+        A message is plain text (`message`), or a code with parameters (`message_code`,
+        `message_params`) that clients can show in the user's language. The text of a code is
+        `message` if given, otherwise what the manager's `messages` formatter renders. A plain
+        `message` clears the code.
+
         Raises:
             JobCancelled: if a cancel was requested
         """
         self.check_cancelled()
-        urgent = self._apply(value, done, total, unit, phase, eta_seconds, message, data)
+        urgent = self._apply(value, done, total, unit, phase, eta_seconds, message, data, message_code, message_params)
         if urgent or self._manager.clock() - self._last_write >= self._manager.report_interval:
             await self.flush()
 
@@ -178,9 +195,13 @@ class JobContext:
             fields.get("value", _NO_CHANGE), fields.get("done", _NO_CHANGE), fields.get("total", _NO_CHANGE),
             fields.get("unit", _NO_CHANGE), fields.get("phase", _NO_CHANGE), fields.get("eta_seconds", _NO_CHANGE),
             fields.get("message", _NO_CHANGE), fields.get("data", _NO_CHANGE),
+            fields.get("message_code", _NO_CHANGE), fields.get("message_params"),
         )
 
-    def _apply(self, value: Any, done: Any, total: Any, unit: Any, phase: Any, eta_seconds: Any, message: Any, data: Any) -> bool:
+    def _apply(
+        self, value: Any, done: Any, total: Any, unit: Any, phase: Any, eta_seconds: Any, message: Any, data: Any,
+        message_code: Any = _NO_CHANGE, message_params: Mapping[str, JsonValue] | None = None,
+    ) -> bool:
         """Apply a report to the pending state; returns whether it should be written at once."""
         changes = {
             name: field_value
@@ -204,12 +225,22 @@ class JobContext:
             if new_phase:
                 urgent = True
             self._progress = Progress.model_validate(merged)
-        if message is not _NO_CHANGE and message != self._message:
-            self._message = message
-            urgent = True
+        message_changed = message is not _NO_CHANGE or message_code is not _NO_CHANGE
+        if message_changed:
+            detail = None
+            if message_code is not _NO_CHANGE and message_code is not None:
+                detail = MessageDetail(code=message_code, params=dict(message_params or {}))
+                if message is _NO_CHANGE:
+                    message = self._manager.render_message(detail.code, detail.params)
+            elif message is _NO_CHANGE:
+                message = None
+            if message != self._message or detail != self._message_detail:
+                self._message = message
+                self._message_detail = detail
+                urgent = True
         if data is not _NO_CHANGE:
             self._data = data
-        self._dirty = self._dirty or bool(changes) or message is not _NO_CHANGE or data is not _NO_CHANGE
+        self._dirty = self._dirty or bool(changes) or message_changed or data is not _NO_CHANGE
         return urgent
 
     async def flush(self) -> None:
@@ -220,7 +251,7 @@ class JobContext:
         self._last_write = self._manager.clock()
         job = await asyncio.to_thread(
             self._manager.store.update, self.job.id,
-            {"progress": self._progress, "message": self._message, "data": self._data},
+            {"progress": self._progress, "message": self._message, "message_detail": self._message_detail, "data": self._data},
             now=self._last_write, expect_status=("active",), expect_holder=self._manager.worker_id,
         )
         self._manager._poke()
@@ -257,6 +288,7 @@ class JobManager:
         report_interval: float = 1.0,
         maintenance_interval: float = 5.0,
         worker_id: str | None = None,
+        messages: MessageFormatter | None = None,
         clock: Callable[[], float] = time.time,
     ):
         """
@@ -271,6 +303,8 @@ class JobManager:
             report_interval: Minimum seconds between two progress writes of a job
             maintenance_interval: Seconds between runs of the maintenance task
             worker_id: Lease holder id of this worker; by default host, pid and a random part
+            messages: Renders the text of a message code (see `render_message()`); by default the
+                texts of `MESSAGES`, and the code itself for other codes
             clock: Current time in epoch seconds (for tests)
         """
         self.store = store
@@ -283,6 +317,7 @@ class JobManager:
         self.report_interval = report_interval
         self.maintenance_interval = maintenance_interval
         self.worker_id = worker_id or f"worker:{socket.gethostname()}:{os.getpid()}:{secrets.token_hex(3)}"
+        self.messages = messages
         self.clock = clock
         self.types: dict[str, JobType] = {}
         self.events = EventBus(store, poll_interval)
@@ -291,6 +326,31 @@ class JobManager:
         self._dispatch_wake: asyncio.Event | None = None
         self._started = False
         self._stopping = False
+
+    def render_message(self, code: str, params: Mapping[str, JsonValue] | None = None) -> str:
+        """
+        The text of a message code: what the `messages` formatter renders, else the default text
+        of a code of the job queue (`MESSAGES`), else the code. A formatter that raises is logged
+        and treated as one that returned None.
+        """
+        params = params or {}
+        if self.messages is not None:
+            try:
+                text = self.messages(code, params)
+            except Exception:
+                logger.exception(f"Could not render message {code}")
+                text = None
+            if text is not None:
+                return text
+        return MESSAGES.get(code, code)
+
+    def _message(self, code: str, params: Mapping[str, JsonValue] | None = None) -> dict[str, Any]:
+        """`message` and `message_detail` of a message code, as arguments of `_finish()`."""
+        detail = MessageDetail(code=code, params=dict(params or {}))
+        return {"message": self.render_message(code, detail.params), "message_detail": detail}
+
+    def _error(self, code: str, status: int, params: Mapping[str, JsonValue] | None = None) -> JobError:
+        return JobError(message=self.render_message(code, params), code=code, params=dict(params or {}), status=status)
 
     # ── Registration ────────────────────────────────────────────────────────
 
@@ -597,6 +657,7 @@ class JobManager:
         lease_expired_before: float | None = None,
         progress: Progress | None = None,
         message: str | None = _NO_CHANGE,
+        message_detail: MessageDetail | None = _NO_CHANGE,
         data: JsonValue = _NO_CHANGE,
     ) -> Job | None:
         """Move a job to a finished status, if it still matches the expectations, and release its resources."""
@@ -613,6 +674,7 @@ class JobManager:
             changes["progress"] = progress
         if message is not _NO_CHANGE:
             changes["message"] = message
+            changes["message_detail"] = None if message_detail is _NO_CHANGE else message_detail
         if data is not _NO_CHANGE:
             changes["data"] = data
         kwargs: dict[str, Any] = {"expect_status": expect_status}
@@ -653,7 +715,7 @@ class JobManager:
             if job.expires_at is not None and job.expires_at.timestamp() < now:
                 raise InvalidState("The job can no longer be resumed")
             if await call_hook(self.hooks.input_changed(job)):
-                await self._finish(job, "expired", now=now, expect_status=("interrupted",), message="The input of the job changed, so it was not resumed.")
+                await self._finish(job, "expired", now=now, expect_status=("interrupted",), **self._message("jobqueue.input_changed"))
                 raise InputChanged("The input of the job changed since it was submitted, so it cannot be resumed")
         claimed = await asyncio.to_thread(self.store.claim, job_id, holder, now + self.lease_ttl, now, from_statuses=("queued", "active", "interrupted"), resume_until=now)
         if claimed is None:
@@ -699,17 +761,26 @@ class JobManager:
         *,
         progress: Progress | None = None,
         message: str | None = None,
+        message_detail: MessageDetail | None = None,
         data: JsonValue = None,
         principal: Principal | None = None,
     ) -> Job:
-        """Report the progress of a client job; renews the lease. Fields that are None keep their value."""
+        """
+        Report the progress of a client job; renews the lease. Fields that are None keep their
+        value. A `message_detail` without `message` gets the text the `messages` formatter
+        renders; a `message` without `message_detail` clears the code.
+        """
         await self._require_holder(job_id, holder, principal)
         now = self.clock()
         changes: dict[str, Any] = {"lease_expires": now + self.lease_ttl}
         if progress is not None:
             changes["progress"] = progress
-        if message is not None:
+        if message_detail is not None:
+            changes["message"] = message if message is not None else self.render_message(message_detail.code, message_detail.params)
+            changes["message_detail"] = message_detail
+        elif message is not None:
             changes["message"] = message
+            changes["message_detail"] = None
         if data is not None:
             changes["data"] = data
         job = await asyncio.to_thread(self.store.update, job_id, changes, now=now, expect_status=("active",), expect_holder=holder)
@@ -812,14 +883,28 @@ class JobManager:
                     raise
             except Exception as e:
                 logger.exception(f"Job {job.id} ({job.type}) failed")
-                status = getattr(e, "status_code", 500)
-                await self._finish_run(job, context, "error", error=JobError(message=str(e) or type(e).__name__, status=status if isinstance(status, int) else 500))
+                await self._finish_run(job, context, "error", error=self._exception_error(e))
             else:
                 await self._finish_run(job, context, "done", result=result)
         finally:
             monitor.cancel()
             self._running.pop(job.id, None)
             self._kick()
+
+    def _exception_error(self, e: Exception) -> JobError:
+        """
+        The error of a job whose handler raised: an integer `status_code` attribute sets its
+        status, a string `code` attribute (with a mapping `params`) its message code.
+        """
+        status = getattr(e, "status_code", 500)
+        status = status if isinstance(status, int) else 500
+        code = getattr(e, "code", None)
+        if isinstance(code, str) and code:
+            params = getattr(e, "params", None)
+            params = dict(params) if isinstance(params, Mapping) else {}
+            text = str(e) if e.args else self.render_message(code, params)
+            return JobError(message=text, code=code, params=params, status=status)
+        return JobError(message=str(e) or type(e).__name__, status=status)
 
     async def _finish_run(self, job: Job, context: JobContext, status: Literal["done", "error", "cancelled"], *, result: JsonValue = None, error: JobError | None = None) -> None:
         # The monitor must not see the finished status and cancel the run before it released the
@@ -833,7 +918,7 @@ class JobManager:
             progress = progress.model_copy(update={"value": 100, "done": progress.total})
         elif status == "done" and progress.value is not None:
             progress = progress.model_copy(update={"value": 100})
-        await self._finish(job, status, now=self.clock(), result=result, error=error, expect_holder=self.worker_id, progress=progress, message=context._message, data=context._data)
+        await self._finish(job, status, now=self.clock(), result=result, error=error, expect_holder=self.worker_id, progress=progress, message=context._message, message_detail=context._message_detail, data=context._data)
 
     async def _interrupt_run(self, job: Job, job_type: JobType) -> None:
         """The worker stops: release the lease, so that the job is resumed or fails at once."""
@@ -899,7 +984,7 @@ class JobManager:
             await self._lease_expired(job, now)
         for job in await asyncio.to_thread(self.store.due_expiry, now):
             if job.status == "interrupted":
-                await self._finish(job, "expired", now=now, expect_status=("interrupted",), message="The job was not resumed in time.")
+                await self._finish(job, "expired", now=now, expect_status=("interrupted",), **self._message("jobqueue.not_resumed"))
             elif job.finished:
                 deleted = await asyncio.to_thread(self.store.delete, job.id)
                 if deleted is not None:
@@ -942,9 +1027,9 @@ class JobManager:
                 logger.info(f"Server job {job.id} queued again after an interruption")
         else:
             if job_type is None or job_type.handler is None:
-                reason = "The job was interrupted, and no worker can run it."
+                code = "jobqueue.no_worker"
             elif job_type.resumable:
-                reason = "The job was interrupted too often."
+                code = "jobqueue.interrupted_too_often"
             else:
-                reason = "The job was interrupted: its worker restarted or stopped responding."
-            await self._finish(job, "error", now=now, error=JobError(message=reason, status=503), **expired_lease)
+                code = "jobqueue.worker_lost"
+            await self._finish(job, "error", now=now, error=self._error(code, 503), **expired_lease)

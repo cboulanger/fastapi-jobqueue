@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from collections.abc import Callable, Mapping
 from typing import Literal
 
 from pydantic import BaseModel, Field, JsonValue
@@ -34,8 +35,27 @@ class Progress(BaseModel):
     eta_seconds: int | None = Field(default=None, ge=0, description="Estimated seconds until the phase is done")
 
 
+class MessageDetail(BaseModel):
+    """
+    A message as a code and its parameters, for clients that show it in the user's language. The
+    plain `message` next to it is the text the host rendered (in its default language).
+    """
+
+    code: str = Field(..., min_length=1, description="Message code, e.g. 'jobqueue.not_resumed' or 'my-plugin:pages_done'")
+    params: dict[str, JsonValue] = Field(default_factory=dict, description="Values of the placeholders of the message")
+
+
+MessageFormatter = Callable[[str, Mapping[str, JsonValue]], str | None]
+"""
+Renders the text of a message code with its parameters, or returns None to use the default text.
+The job queue has no notion of languages: the host decides what the text is (e.g. English).
+"""
+
+
 class JobError(BaseModel):
     message: str
+    code: str | None = Field(default=None, description="Message code of the error, for clients that translate it")
+    params: dict[str, JsonValue] = Field(default_factory=dict, description="Parameters of the message code")
     status: int = Field(default=500, description="HTTP-like status: below 500 for errors caused by the request, 500 and above for failures")
 
 
@@ -60,6 +80,7 @@ class Job(BaseModel):
     status: JobStatus
     progress: Progress = Field(default_factory=Progress)
     message: str | None = None
+    message_detail: MessageDetail | None = Field(default=None, description="Code and parameters of `message`, if it has one")
     data: JsonValue = None
     params: JsonValue = None
     input_hash: str | None = None
@@ -91,6 +112,7 @@ class JobEvent(BaseModel):
     status: JobStatus
     progress: Progress
     message: str | None = None
+    message_detail: MessageDetail | None = None
     data: JsonValue = None
     result: JsonValue = Field(default=None, description="Only for status 'done'")
     error: JobError | None = Field(default=None, description="Only for status 'error'")
@@ -119,7 +141,8 @@ class StepRequest(HolderRequest):
 
 class ReportRequest(HolderRequest):
     progress: Progress | None = None
-    message: str | None = None
+    message: str | None = Field(default=None, description="Text of the message; rendered from `message_detail` if omitted")
+    message_detail: MessageDetail | None = None
     data: JsonValue = None
 
 

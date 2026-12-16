@@ -100,13 +100,40 @@ async def run_ocr(ctx: JobContext, params: OcrParams) -> dict:
 job = await jobs.submit("ocr", {"file_id": "abc"}, owner=user_id, resources=["document:abc"])
 ```
 
-- `ctx.report(value=None, *, done, total, unit, phase, eta_seconds, message, data)` updates the progress; omitted fields keep their value, except that a new phase starts without the counts of the previous one (`value`, `done`, `total`, `unit` and `eta_seconds` are reset unless given, so a phase reported without counts shows as indeterminate). `value` is computed from `done`/`total`, and is None when a report clears either. Writes are coalesced to one per `report_interval` (default 1 s); a new phase or message is written at once.
+- `ctx.report(value=None, *, done, total, unit, phase, eta_seconds, message, message_code, message_params, data)` updates the progress; omitted fields keep their value, except that a new phase starts without the counts of the previous one (`value`, `done`, `total`, `unit` and `eta_seconds` are reset unless given, so a phase reported without counts shows as indeterminate). `value` is computed from `done`/`total`, and is None when a report clears either. Writes are coalesced to one per `report_interval` (default 1 s); a new phase or message is written at once.
 - `ctx.report()`, `ctx.save_step()` and `ctx.check_cancelled()` raise `JobCancelled` when the user cancelled the job. It is a `BaseException`, so `except Exception` handlers do not swallow it. With `cancel_task=True`, a cancel also cancels the handler's task, which interrupts an awaited call at once.
 - Handlers must not block the event loop: the lease of a running server job is renewed by an asyncio task of the worker. A blocking call longer than `lease_ttl` (e.g. a synchronous HTTP request) stalls the renewal and every other request of the worker. The worker logs a warning, and its own maintenance renews the lease of a job it still runs, but another worker may take the job over or fail it meanwhile. Run blocking work in a thread (`asyncio.to_thread`) and use `ctx.report_threadsafe(...)` and `ctx.check_cancelled()` there.
 - `max_concurrent` limits the active jobs of the type across all workers.
 - `resumable=True`: after an interruption (worker restart or crash), the handler runs again in any worker, with the saved steps (`ctx.attempt` is then above 1). After 3 attempts the job fails. Without it, an interrupted job fails.
-- An exception fails the job with its message; an exception with an integer `status_code` attribute sets the error status.
+- An exception fails the job with its message; an exception with an integer `status_code` attribute sets the error status, one with a string `code` attribute (and a mapping `params`) the message code of the error (see [Message codes](#message-codes)).
 - A process that only serves the API registers the type without a handler: `jobs.register_type("ocr", driver="server")`. The jobs then run in the workers that have the handler.
+
+## Message codes
+
+The job queue does not translate. A message (the `message` of a job or event, an error) is plain text, or also a code with parameters, which a client can show in the user's language:
+
+```python
+await ctx.report(message_code="ocr:pages_done", message_params={"done": 4, "total": 10})
+```
+
+The job then has `message_detail: {"code": "ocr:pages_done", "params": {"done": 4, "total": 10}}`, and `message` is the text that the host's formatter renders:
+
+```python
+def render(code: str, params: Mapping[str, JsonValue]) -> str | None:
+    return my_i18n.translate(code, params, locale="en")  # None: use the default text
+
+jobs = JobManager(store, messages=render)
+```
+
+Without a formatter, or when it returns None, the text is the default text of the job queue's own codes (`MESSAGES`), or else the code. A plain `message` clears the code. Errors carry `code` and `params` next to `message`; the job queue's own messages and errors use these codes:
+
+| Code | Default text |
+| --- | --- |
+| `jobqueue.input_changed` | The input of the job changed, so it was not resumed. |
+| `jobqueue.not_resumed` | The job was not resumed in time. |
+| `jobqueue.no_worker` | The job was interrupted, and no worker can run it. |
+| `jobqueue.interrupted_too_often` | The job was interrupted too often. |
+| `jobqueue.worker_lost` | The job was interrupted: its worker restarted or stopped responding. |
 
 ## Client jobs
 
@@ -132,8 +159,8 @@ Paths are relative to the prefix the router is mounted at. All endpoints require
 | `POST /{id}/claim` | owner | `{holder}`: start, take over or resume a client job; returns it with its steps. 409 if another holder's lease is valid, or the input changed |
 | `POST /{id}/heartbeat` | lease holder | `{holder}`: renew the lease; the job says whether a cancel was requested |
 | `PUT /{id}/steps/{key}` | lease holder | `{holder, result}`: save a step. 204 |
-| `POST /{id}/report` | lease holder | `{holder, progress?, message?, data?}`: report and renew the lease |
-| `POST /{id}/finish` | lease holder | `{holder, result?}`, `{holder, error: {message, status}}` or `{holder, cancelled: true}` |
+| `POST /{id}/report` | lease holder | `{holder, progress?, message?, message_detail?, data?}`: report and renew the lease; `message_detail` is `{code, params}` |
+| `POST /{id}/finish` | lease holder | `{holder, result?}`, `{holder, error: {message, status, code?, params?}}` or `{holder, cancelled: true}` |
 | `POST /cancel-all` | admin | `{type?, owner?, status?}`: cancel matching unfinished jobs; returns `{count}` |
 | `DELETE /` | admin | Query `type`, `owner`, `status`: delete matching jobs; returns `{count}` |
 
@@ -146,7 +173,7 @@ Every change of a job is an event:
 ```json
 {"id": 812, "seq": 7, "job_id": "Qx…", "type": "ocr", "status": "active",
  "progress": {"value": 40, "done": 4, "total": 10, "unit": "pages", "phase": "Recognizing text", "eta_seconds": null},
- "message": null, "data": null, "result": null, "error": null, "cancel_requested": false, "at": "2026-11-26T15:00:00Z"}
+ "message": null, "message_detail": null, "data": null, "result": null, "error": null, "cancel_requested": false, "at": "2026-11-26T15:00:00Z"}
 ```
 
 `seq` counts the events of a job; `id` is a global id (null in snapshots). `result` is set in the `done` event, `error` in the `error` event.
