@@ -100,7 +100,7 @@ async def run_ocr(ctx: JobContext, params: OcrParams) -> dict:
 job = await jobs.submit("ocr", {"file_id": "abc"}, owner=user_id, resources=["document:abc"])
 ```
 
-- `ctx.report(value=None, *, done, total, unit, phase, eta_seconds, message, message_code, message_params, data)` updates the progress; omitted fields keep their value, except that a new phase starts without the counts of the previous one (`value`, `done`, `total`, `unit` and `eta_seconds` are reset unless given, so a phase reported without counts shows as indeterminate). `value` is computed from `done`/`total`, and is None when a report clears either. Writes are coalesced to one per `report_interval` (default 1 s); a new phase or message is written at once.
+- `ctx.report(value=None, *, done, total, unit, phase, eta_seconds, message, message_code, message_params, data, phase_code, phase_params)` updates the progress; omitted fields keep their value, except that a new phase starts without the counts of the previous one (`value`, `done`, `total`, `unit` and `eta_seconds` are reset unless given, so a phase reported without counts shows as indeterminate). `value` is computed from `done`/`total`, and is None when a report clears either. Writes are coalesced to one per `report_interval` (default 1 s); a new phase or message is written at once.
 - `ctx.report()`, `ctx.save_step()` and `ctx.check_cancelled()` raise `JobCancelled` when the user cancelled the job. It is a `BaseException`, so `except Exception` handlers do not swallow it. With `cancel_task=True`, a cancel also cancels the handler's task, which interrupts an awaited call at once.
 - Handlers must not block the event loop: the lease of a running server job is renewed by an asyncio task of the worker. A blocking call longer than `lease_ttl` (e.g. a synchronous HTTP request) stalls the renewal and every other request of the worker. The worker logs a warning, and its own maintenance renews the lease of a job it still runs, but another worker may take the job over or fail it meanwhile. Run blocking work in a thread (`asyncio.to_thread`) and use `ctx.report_threadsafe(...)` and `ctx.check_cancelled()` there.
 - `max_concurrent` limits the active jobs of the type across all workers.
@@ -125,7 +125,11 @@ def render(code: str, params: Mapping[str, JsonValue]) -> str | None:
 jobs = JobManager(store, messages=render)
 ```
 
-Without a formatter, or when it returns None, the text is the default text of the job queue's own codes (`MESSAGES`), or else the code. A plain `message` clears the code. Errors carry `code` and `params` next to `message`; the job queue's own messages and errors use these codes:
+Without a formatter, or when it returns None, the text is the default text of the job queue's own codes (`MESSAGES`, placeholders written `{{name}}`), or else the code. A plain `message` clears the code.
+
+The phase of the progress works the same way: `ctx.report(phase_code="ocr:reading", phase_params={...})` sets `progress.phase` to the rendered text and `progress.phase_detail` to the code; a plain `phase` clears it. A client job reports a `phase_detail` in its `progress`; without a `phase`, the text is rendered.
+
+Errors carry `code` and `params` next to `message`: those of failed jobs (`JobError`), and those the API raises (`JobQueueError`, e.g. `ResourceBusy("...", code="host:busy", params={...})` from a host's hook). With `JobManager(structured_errors=True)`, the `detail` of an HTTP error of the REST API is `{"code", "params", "message"}` for an error with a code, instead of the text. The job queue's own messages and errors use these codes:
 
 | Code | Default text |
 | --- | --- |
@@ -134,6 +138,22 @@ Without a formatter, or when it returns None, the text is the default text of th
 | `jobqueue.no_worker` | The job was interrupted, and no worker can run it. |
 | `jobqueue.interrupted_too_often` | The job was interrupted too often. |
 | `jobqueue.worker_lost` | The job was interrupted: its worker restarted or stopped responding. |
+| `jobqueue.errors.unknown_type` | Unknown job type: {{type}} |
+| `jobqueue.errors.invalid_params` | Invalid parameters: {{error}} |
+| `jobqueue.errors.job_not_found` | Job not found: {{job_id}} |
+| `jobqueue.errors.finished` | The job is {{status}} |
+| `jobqueue.errors.not_resumable` | The job can no longer be resumed |
+| `jobqueue.errors.input_changed` | The input of the job changed since it was submitted, so it cannot be resumed |
+| `jobqueue.errors.lease_held` | Another driver holds the job's lease |
+| `jobqueue.errors.lease_not_held` | The lease is not held by this holder |
+| `jobqueue.errors.job_finished` | The job is finished |
+| `jobqueue.errors.owner_only` | Only the owner can drive a job |
+| `jobqueue.errors.not_client_job` | Not a client job |
+| `jobqueue.errors.admin_only` | Only admins can do this |
+| `jobqueue.errors.submit_not_allowed` | Job type cannot be submitted: {{type}} |
+| `jobqueue.errors.cancel_not_allowed` | Only the owner or an admin can cancel the job |
+| `jobqueue.errors.delete_not_allowed` | Only the owner or an admin can delete the job |
+| `jobqueue.errors.cancel_first` | Cancel the job first; only admins can delete unfinished jobs |
 
 ## Client jobs
 
@@ -192,6 +212,8 @@ Polling `GET /{id}` with `If-None-Match` is the alternative for clients that can
 | `poll_interval` | 0.5 | Seconds between checks for cancel requests and new events |
 | `report_interval` | 1.0 | Minimum seconds between progress writes of a server job |
 | `maintenance_interval` | 5.0 | Seconds between checks for expired leases and jobs |
+| `messages` | None | Formatter of message codes, see [Message codes](#message-codes) |
+| `structured_errors` | False | HTTP errors with a message code have a `detail` object `{code, params, message}` |
 
 `SqliteJobStore(path, events_kept=100)` creates the database file and its directory. `MemoryJobStore()` is the same store in memory, for tests and single-process hosts.
 

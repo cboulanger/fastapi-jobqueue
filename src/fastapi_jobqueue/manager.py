@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import secrets
 import socket
 import time
@@ -27,7 +28,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapp
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from fastapi import APIRouter, FastAPI
 from pydantic import BaseModel, JsonValue, ValidationError
@@ -40,6 +41,7 @@ from .errors import (
     InvalidState,
     JobCancelled,
     JobNotFound,
+    JobQueueError,
     LeaseConflict,
     PermissionDenied,
     UnknownJobType,
@@ -59,8 +61,37 @@ MESSAGES: dict[str, str] = {
     "jobqueue.no_worker": "The job was interrupted, and no worker can run it.",
     "jobqueue.interrupted_too_often": "The job was interrupted too often.",
     "jobqueue.worker_lost": "The job was interrupted: its worker restarted or stopped responding.",
+    "jobqueue.errors.unknown_type": "Unknown job type: {{type}}",
+    "jobqueue.errors.invalid_params": "Invalid parameters: {{error}}",
+    "jobqueue.errors.job_not_found": "Job not found: {{job_id}}",
+    "jobqueue.errors.finished": "The job is {{status}}",
+    "jobqueue.errors.not_resumable": "The job can no longer be resumed",
+    "jobqueue.errors.input_changed": "The input of the job changed since it was submitted, so it cannot be resumed",
+    "jobqueue.errors.lease_held": "Another driver holds the job's lease",
+    "jobqueue.errors.lease_not_held": "The lease is not held by this holder",
+    "jobqueue.errors.job_finished": "The job is finished",
+    "jobqueue.errors.owner_only": "Only the owner can drive a job",
+    "jobqueue.errors.not_client_job": "Not a client job",
+    "jobqueue.errors.admin_only": "Only admins can do this",
+    "jobqueue.errors.submit_not_allowed": "Job type cannot be submitted: {{type}}",
+    "jobqueue.errors.cancel_not_allowed": "Only the owner or an admin can cancel the job",
+    "jobqueue.errors.delete_not_allowed": "Only the owner or an admin can delete the job",
+    "jobqueue.errors.cancel_first": "Cancel the job first; only admins can delete unfinished jobs",
 }
-"""Codes and default texts of the messages of the job queue itself."""
+"""
+Codes and default texts of the messages of the job queue itself. Placeholders are written
+`{{name}}`; a host's formatter (`JobManager(messages=...)`) may render the codes differently.
+"""
+
+_PLACEHOLDER = re.compile(r"\{\{\s*(\w+)\s*\}\}")
+
+
+def _interpolate(text: str, params: Mapping[str, JsonValue]) -> str:
+    """Replace the `{{name}}` placeholders of a default text; unknown ones stay as they are."""
+    return _PLACEHOLDER.sub(lambda m: str(params[m.group(1)]) if m.group(1) in params else m.group(0), text)
+
+
+_E = TypeVar("_E", bound=JobQueueError)
 
 MAX_ATTEMPTS = 3
 """A server job that was interrupted this many times (e.g. it crashes its worker) fails."""
@@ -157,6 +188,8 @@ class JobContext:
         message_code: str | None = _NO_CHANGE,
         message_params: Mapping[str, JsonValue] | None = None,
         data: JsonValue = _NO_CHANGE,
+        phase_code: str | None = _NO_CHANGE,
+        phase_params: Mapping[str, JsonValue] | None = None,
     ) -> None:
         """
         Report progress; omitted fields keep their value, except that a new phase starts without
@@ -169,13 +202,15 @@ class JobContext:
         A message is plain text (`message`), or a code with parameters (`message_code`,
         `message_params`) that clients can show in the user's language. The text of a code is
         `message` if given, otherwise what the manager's `messages` formatter renders. A plain
-        `message` clears the code.
+        `message` clears the code. The phase works the same way: plain text (`phase`), or a code
+        with parameters (`phase_code`, `phase_params`), whose text goes into `phase` and whose code
+        into `progress.phase_detail`.
 
         Raises:
             JobCancelled: if a cancel was requested
         """
         self.check_cancelled()
-        urgent = self._apply(value, done, total, unit, phase, eta_seconds, message, data, message_code, message_params)
+        urgent = self._apply(value, done, total, unit, phase, eta_seconds, message, data, message_code, message_params, phase_code, phase_params)
         if urgent or self._manager.clock() - self._last_write >= self._manager.report_interval:
             await self.flush()
 
@@ -196,21 +231,33 @@ class JobContext:
             fields.get("unit", _NO_CHANGE), fields.get("phase", _NO_CHANGE), fields.get("eta_seconds", _NO_CHANGE),
             fields.get("message", _NO_CHANGE), fields.get("data", _NO_CHANGE),
             fields.get("message_code", _NO_CHANGE), fields.get("message_params"),
+            fields.get("phase_code", _NO_CHANGE), fields.get("phase_params"),
         )
 
     def _apply(
         self, value: Any, done: Any, total: Any, unit: Any, phase: Any, eta_seconds: Any, message: Any, data: Any,
         message_code: Any = _NO_CHANGE, message_params: Mapping[str, JsonValue] | None = None,
+        phase_code: Any = _NO_CHANGE, phase_params: Mapping[str, JsonValue] | None = None,
     ) -> bool:
         """Apply a report to the pending state; returns whether it should be written at once."""
+        phase_detail: Any = _NO_CHANGE
+        if phase_code is not _NO_CHANGE:
+            phase_detail = MessageDetail(code=phase_code, params=dict(phase_params or {})) if phase_code is not None else None
+            if phase is _NO_CHANGE:
+                phase = self._manager.render_message(phase_detail.code, phase_detail.params) if phase_detail is not None else None
+        elif phase is not _NO_CHANGE:
+            # a plain phase clears the code
+            phase_detail = None
         changes = {
             name: field_value
-            for name, field_value in (("value", value), ("done", done), ("total", total), ("unit", unit), ("phase", phase), ("eta_seconds", eta_seconds))
+            for name, field_value in (("value", value), ("done", done), ("total", total), ("unit", unit), ("phase", phase), ("phase_detail", phase_detail), ("eta_seconds", eta_seconds))
             if field_value is not _NO_CHANGE
         }
         urgent = False
         if changes:
-            new_phase = "phase" in changes and changes["phase"] != self._progress.phase
+            new_phase = ("phase" in changes and changes["phase"] != self._progress.phase) or (
+                "phase_detail" in changes and changes["phase_detail"] != self._progress.phase_detail
+            )
             current = self._progress.model_dump()
             if new_phase:
                 # The counts of the previous phase do not describe the new one
@@ -289,6 +336,7 @@ class JobManager:
         maintenance_interval: float = 5.0,
         worker_id: str | None = None,
         messages: MessageFormatter | None = None,
+        structured_errors: bool = False,
         clock: Callable[[], float] = time.time,
     ):
         """
@@ -305,6 +353,8 @@ class JobManager:
             worker_id: Lease holder id of this worker; by default host, pid and a random part
             messages: Renders the text of a message code (see `render_message()`); by default the
                 texts of `MESSAGES`, and the code itself for other codes
+            structured_errors: The `detail` of the HTTP errors of the REST API is an object
+                `{code, params, message}` for errors with a message code, instead of the text
             clock: Current time in epoch seconds (for tests)
         """
         self.store = store
@@ -318,6 +368,7 @@ class JobManager:
         self.maintenance_interval = maintenance_interval
         self.worker_id = worker_id or f"worker:{socket.gethostname()}:{os.getpid()}:{secrets.token_hex(3)}"
         self.messages = messages
+        self.structured_errors = structured_errors
         self.clock = clock
         self.types: dict[str, JobType] = {}
         self.events = EventBus(store, poll_interval)
@@ -342,7 +393,11 @@ class JobManager:
                 text = None
             if text is not None:
                 return text
-        return MESSAGES.get(code, code)
+        return _interpolate(MESSAGES[code], params) if code in MESSAGES else code
+
+    def error(self, error_class: type[_E], code: str, /, **params: JsonValue) -> _E:
+        """An error of the job queue with a message code; its text is rendered with `render_message()`."""
+        return error_class(self.render_message(code, params), code=code, params=params)
 
     def _message(self, code: str, params: Mapping[str, JsonValue] | None = None) -> dict[str, Any]:
         """`message` and `message_detail` of a message code, as arguments of `_finish()`."""
@@ -413,7 +468,7 @@ class JobManager:
     def _type(self, name: str) -> JobType:
         job_type = self.types.get(name)
         if job_type is None:
-            raise UnknownJobType(f"Unknown job type: {name}")
+            raise self.error(UnknownJobType, "jobqueue.errors.unknown_type", type=name)
         return job_type
 
     def _retention(self, job_type: JobType | None) -> float:
@@ -507,7 +562,7 @@ class JobManager:
             try:
                 params = registered.params_model.model_validate(params).model_dump(mode="json")
             except ValidationError as e:
-                raise InvalidParams(str(e)) from e
+                raise self.error(InvalidParams, "jobqueue.errors.invalid_params", error=str(e)) from e
         if idempotency_key is not None:
             existing = await asyncio.to_thread(self.store.find_by_idempotency_key, owner, idempotency_key)
             if existing is not None:
@@ -545,7 +600,7 @@ class JobManager:
         """
         job = await asyncio.to_thread(self.store.get, job_id, steps=steps)
         if job is None or (viewer is not None and not self.can_view(viewer, job)):
-            raise JobNotFound(f"Job not found: {job_id}")
+            raise self.error(JobNotFound, "jobqueue.errors.job_not_found", job_id=job_id)
         return job
 
     async def list(
@@ -610,7 +665,7 @@ class JobManager:
         """Delete a job, whatever its status; an active one is stopped. Releases its resources."""
         job = await asyncio.to_thread(self.store.delete, job_id)
         if job is None:
-            raise JobNotFound(f"Job not found: {job_id}")
+            raise self.error(JobNotFound, "jobqueue.errors.job_not_found", job_id=job_id)
         running = self._running.get(job_id)
         if running is not None:
             running.lost = True
@@ -709,17 +764,17 @@ class JobManager:
         """
         job = await self._client_job(job_id, principal)
         if job.finished:
-            raise InvalidState(f"The job is {job.status}")
+            raise self.error(InvalidState, "jobqueue.errors.finished", status=job.status)
         now = self.clock()
         if job.status == "interrupted":
             if job.expires_at is not None and job.expires_at.timestamp() < now:
-                raise InvalidState("The job can no longer be resumed")
+                raise self.error(InvalidState, "jobqueue.errors.not_resumable")
             if await call_hook(self.hooks.input_changed(job)):
                 await self._finish(job, "expired", now=now, expect_status=("interrupted",), **self._message("jobqueue.input_changed"))
-                raise InputChanged("The input of the job changed since it was submitted, so it cannot be resumed")
+                raise self.error(InputChanged, "jobqueue.errors.input_changed")
         claimed = await asyncio.to_thread(self.store.claim, job_id, holder, now + self.lease_ttl, now, from_statuses=("queued", "active", "interrupted"), resume_until=now)
         if claimed is None:
-            raise LeaseConflict("Another driver holds the job's lease")
+            raise self.error(LeaseConflict, "jobqueue.errors.lease_held")
         self._poke()
         if claimed.resources:
             await call_hook(self.hooks.renew(claimed))
@@ -737,7 +792,7 @@ class JobManager:
         now = self.clock()
         job = await asyncio.to_thread(self.store.update, job_id, {"lease_expires": now + self.lease_ttl}, now=now, expect_status=("active",), expect_holder=holder, event=False)
         if job is None:
-            raise LeaseConflict("The lease is not held by this holder")
+            raise self.error(LeaseConflict, "jobqueue.errors.lease_not_held")
         if job.resources:
             await call_hook(self.hooks.renew(job))
         return job
@@ -750,9 +805,9 @@ class JobManager:
         if holder is not None:
             await self._require_holder(job_id, holder, principal)
         elif (await self.get(job_id)).finished:
-            raise InvalidState("The job is finished")
+            raise self.error(InvalidState, "jobqueue.errors.job_finished")
         if not await asyncio.to_thread(self.store.save_step, job_id, key, result, self.clock()):
-            raise JobNotFound(f"Job not found: {job_id}")
+            raise self.error(JobNotFound, "jobqueue.errors.job_not_found", job_id=job_id)
 
     async def report(
         self,
@@ -774,6 +829,8 @@ class JobManager:
         now = self.clock()
         changes: dict[str, Any] = {"lease_expires": now + self.lease_ttl}
         if progress is not None:
+            if progress.phase_detail is not None and progress.phase is None:
+                progress = progress.model_copy(update={"phase": self.render_message(progress.phase_detail.code, progress.phase_detail.params)})
             changes["progress"] = progress
         if message_detail is not None:
             changes["message"] = message if message is not None else self.render_message(message_detail.code, message_detail.params)
@@ -785,7 +842,7 @@ class JobManager:
             changes["data"] = data
         job = await asyncio.to_thread(self.store.update, job_id, changes, now=now, expect_status=("active",), expect_holder=holder)
         if job is None:
-            raise LeaseConflict("The lease is not held by this holder")
+            raise self.error(LeaseConflict, "jobqueue.errors.lease_not_held")
         self._poke()
         return job
 
@@ -804,21 +861,21 @@ class JobManager:
         status: Literal["done", "error", "cancelled"] = "cancelled" if cancelled else "error" if error is not None else "done"
         finished = await self._finish(job, status, now=self.clock(), result=result, error=error, expect_holder=holder)
         if finished is None:
-            raise LeaseConflict("The lease is not held by this holder")
+            raise self.error(LeaseConflict, "jobqueue.errors.lease_not_held")
         return finished
 
     async def _client_job(self, job_id: str, principal: Principal | None) -> Job:
         job = await self.get(job_id, viewer=principal)
         if principal is not None and job.owner != principal.id:
-            raise PermissionDenied("Only the owner can drive a job")
+            raise self.error(PermissionDenied, "jobqueue.errors.owner_only")
         if job.driver != "client":
-            raise InvalidState("Not a client job")
+            raise self.error(InvalidState, "jobqueue.errors.not_client_job")
         return job
 
     async def _require_holder(self, job_id: str, holder: str, principal: Principal | None) -> Job:
         job = await self._client_job(job_id, principal)
         if job.status != "active" or job.lease is None or job.lease.holder != holder:
-            raise LeaseConflict("The lease is not held by this holder")
+            raise self.error(LeaseConflict, "jobqueue.errors.lease_not_held")
         return job
 
     # ── Server driver ──────────────────────────────────────────────────────

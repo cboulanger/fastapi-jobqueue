@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
+from pydantic import JsonValue
+
 
 class JobCancelled(BaseException):
     """
@@ -13,13 +17,22 @@ class JobCancelled(BaseException):
 
 
 class JobQueueError(Exception):
-    """Base class of the errors that the REST API maps to HTTP responses."""
+    """
+    Base class of the errors that the REST API maps to HTTP responses.
+
+    An error may carry a message code and its parameters (`code`, `params`) next to its text, for
+    clients that show it in the user's language. The errors of the job queue itself have codes
+    (`jobqueue.errors.*`, see `MESSAGES`); a host raising e.g. `ResourceBusy` from its hooks may
+    give one. With `JobManager(structured_errors=True)` the REST API sends the code.
+    """
 
     status_code = 400
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, *, code: str | None = None, params: Mapping[str, JsonValue] | None = None):
         super().__init__(message)
         self.message = message
+        self.code = code
+        self.params: dict[str, JsonValue] = dict(params or {})
 
 
 class UnknownJobType(JobQueueError):
