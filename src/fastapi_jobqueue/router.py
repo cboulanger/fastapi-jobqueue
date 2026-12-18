@@ -21,7 +21,7 @@ from pydantic import JsonValue
 
 from ._aio import Timeout, wait_or_timeout
 from .auth import Principal
-from .errors import JobQueueError, PermissionDenied, UnknownJobType
+from .errors import InvalidState, JobQueueError, PermissionDenied, UnknownJobType
 from .models import (
     BulkFilter,
     BulkResult,
@@ -40,10 +40,6 @@ if TYPE_CHECKING:
 
 KEEPALIVE_SECONDS = 15.0
 NDJSON = "application/x-ndjson"
-
-
-def _http(error: JobQueueError) -> HTTPException:
-    return HTTPException(status_code=error.status_code, detail=error.message)
 
 
 def _snapshot_event(job: Job, global_id: int | None = None) -> JobEvent:
@@ -85,6 +81,12 @@ def create_router(manager: JobManager, **kwargs: Any) -> APIRouter:
     router = APIRouter(**kwargs)
     current_principal = manager.auth.current_principal
 
+    def _http(error: JobQueueError) -> HTTPException:
+        """The HTTP error of an error; with `structured_errors`, its detail carries the message code."""
+        if manager.structured_errors and error.code:
+            return HTTPException(status_code=error.status_code, detail={"code": error.code, "params": error.params, "message": error.message})
+        return HTTPException(status_code=error.status_code, detail=error.message)
+
     async def run(coro: Any) -> Any:
         try:
             return await coro
@@ -93,7 +95,7 @@ def create_router(manager: JobManager, **kwargs: Any) -> APIRouter:
 
     def require_admin(principal: Principal) -> None:
         if not principal.is_admin:
-            raise _http(PermissionDenied("Only admins can do this"))
+            raise _http(manager.error(PermissionDenied, "jobqueue.errors.admin_only"))
 
     @router.post("", response_model=Job, status_code=201, summary="Submit a job")
     async def submit_job(
@@ -103,7 +105,7 @@ def create_router(manager: JobManager, **kwargs: Any) -> APIRouter:
     ) -> Job:
         job_type = manager.types.get(body.type)
         if job_type is None or not job_type.rest or not manager.auth.may_submit(principal, body.type):
-            raise _http(UnknownJobType(f"Job type cannot be submitted: {body.type}"))
+            raise _http(manager.error(UnknownJobType, "jobqueue.errors.submit_not_allowed", type=body.type))
         return await run(manager.submit(
             body.type, body.params, owner=principal.id, visibility=body.visibility,
             input_hash=body.input_hash, resources=body.resources, idempotency_key=idempotency_key,
@@ -252,7 +254,7 @@ def create_router(manager: JobManager, **kwargs: Any) -> APIRouter:
     async def cancel_job(job_id: str, principal: Principal = Depends(current_principal)) -> Job:
         job = await run(manager.get(job_id, viewer=principal))
         if not manager.can_cancel(principal, job):
-            raise _http(PermissionDenied("Only the owner or an admin can cancel the job"))
+            raise _http(manager.error(PermissionDenied, "jobqueue.errors.cancel_not_allowed"))
         return await run(manager.cancel(job_id))
 
     @router.delete("/{job_id}", response_model=Job, summary="Delete a job")
@@ -260,9 +262,9 @@ def create_router(manager: JobManager, **kwargs: Any) -> APIRouter:
         job = await run(manager.get(job_id, viewer=principal))
         if not principal.is_admin:
             if job.owner != principal.id:
-                raise _http(PermissionDenied("Only the owner or an admin can delete the job"))
+                raise _http(manager.error(PermissionDenied, "jobqueue.errors.delete_not_allowed"))
             if not job.finished:
-                raise HTTPException(status_code=409, detail="Cancel the job first; only admins can delete unfinished jobs")
+                raise _http(manager.error(InvalidState, "jobqueue.errors.cancel_first"))
         return await run(manager.delete(job_id))
 
     @router.post("/{job_id}/claim", response_model=Job, summary="Take or renew the lease of a client job (includes the steps)")

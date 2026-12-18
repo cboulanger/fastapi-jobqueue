@@ -24,17 +24,6 @@ HOLDING_STATUSES: frozenset[str] = frozenset({"queued", "active", "interrupted"}
 """Statuses in which a job holds its resources."""
 
 
-class Progress(BaseModel):
-    """Progress of a job. All fields are optional; `value` null means indeterminate."""
-
-    value: int | None = Field(default=None, ge=0, le=100, description="Percentage, or null if indeterminate")
-    done: int | None = Field(default=None, ge=0, description="Units done in the current phase")
-    total: int | None = Field(default=None, ge=0, description="Units of the current phase")
-    unit: str | None = Field(default=None, description="Name of the units, e.g. 'pages'")
-    phase: str | None = Field(default=None, description="Name of the current phase")
-    eta_seconds: int | None = Field(default=None, ge=0, description="Estimated seconds until the phase is done")
-
-
 class MessageDetail(BaseModel):
     """
     A message as a code and its parameters, for clients that show it in the user's language. The
@@ -43,6 +32,18 @@ class MessageDetail(BaseModel):
 
     code: str = Field(..., min_length=1, description="Message code, e.g. 'jobqueue.not_resumed' or 'my-plugin:pages_done'")
     params: dict[str, JsonValue] = Field(default_factory=dict, description="Values of the placeholders of the message")
+
+
+class Progress(BaseModel):
+    """Progress of a job. All fields are optional; `value` null means indeterminate."""
+
+    value: int | None = Field(default=None, ge=0, le=100, description="Percentage, or null if indeterminate")
+    done: int | None = Field(default=None, ge=0, description="Units done in the current phase")
+    total: int | None = Field(default=None, ge=0, description="Units of the current phase")
+    unit: str | None = Field(default=None, description="Name of the units, e.g. 'pages'")
+    phase: str | None = Field(default=None, description="Name of the current phase")
+    phase_detail: MessageDetail | None = Field(default=None, description="Code and parameters of `phase`, if it has one")
+    eta_seconds: int | None = Field(default=None, ge=0, description="Estimated seconds until the phase is done")
 
 
 MessageFormatter = Callable[[str, Mapping[str, JsonValue]], str | None]
