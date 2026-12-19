@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -142,14 +143,34 @@ class SqliteJobStore:
         self._conn.execute("PRAGMA busy_timeout = 30000")
         self._conn.execute("PRAGMA foreign_keys = ON")
         if self.path != ":memory:":
-            self._conn.execute("PRAGMA journal_mode = WAL")
+            self._enable_wal()
             self._conn.execute("PRAGMA synchronous = NORMAL")
         with self._lock:
             self._conn.executescript(SCHEMA)
+        with self._transaction():
             self._migrate()
 
+    def _enable_wal(self, timeout: float = 30.0) -> None:
+        """
+        Switch the database to WAL mode, which persists in the file.
+
+        Switching needs an exclusive lock, and SQLite can refuse it with "database is locked" without
+        waiting for the busy timeout while another process creates or switches the same database, as
+        the workers of a server do on its first start. So it is retried until `timeout` seconds pass.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if self._conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+                    self._conn.execute("PRAGMA journal_mode = WAL")
+                return
+            except sqlite3.OperationalError as error:
+                if "locked" not in str(error) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+
     def _migrate(self) -> None:
-        """Add the columns that databases of older versions lack."""
+        """Add the columns that databases of older versions lack; runs in a transaction, so concurrent processes add each column once."""
         for table in ("jobs", "job_events"):
             columns = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})")}
             if "message_detail" not in columns:
